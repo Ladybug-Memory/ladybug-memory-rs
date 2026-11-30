@@ -290,6 +290,8 @@ enum OntoFormatArg {
     RdfsTurtle,
     /// SHACL shapes in Turtle syntax.
     ShaclTurtle,
+    /// LinkML model in YAML syntax (stored, not projected).
+    LinkmlYaml,
 }
 
 impl OntoFormatArg {
@@ -300,6 +302,7 @@ impl OntoFormatArg {
             Self::OwlRdfxml => F::OwlRdfxml,
             Self::RdfsTurtle => F::RdfsTurtle,
             Self::ShaclTurtle => F::ShaclTurtle,
+            Self::LinkmlYaml => F::LinkmlYaml,
         }
     }
 }
@@ -1149,6 +1152,37 @@ fn cmd_onto_get(args: OntoGetArgs, db: Option<String>, out: Out) -> Result<()> {
     let pub_ = onto::inspect(&args.reference)?;
     let artifact = onto::select_artifact(&pub_, args.format.map(|f| f.as_ohi()))?.clone();
     let bytes = onto::download(&artifact)?;
+    // LinkML models store as text (no graph is created); everything RDF
+    // projects into the graph.
+    if artifact.format == lb_memory::onto::Format::LinkmlYaml {
+        let text =
+            String::from_utf8(bytes).map_err(|e| anyhow!("linkml artifact is not UTF-8: {e}"))?;
+        let checks = lb_memory::constraints::suite_from_linkml(&graph, &text)?.len();
+        onto::store_model(
+            &store,
+            &graph,
+            &artifact.format.to_string(),
+            &text,
+            &artifact.url,
+            &artifact.sha256,
+        )?;
+        if out.json {
+            print_json(
+                &serde_json::json!({
+                    "model": graph,
+                    "media_type": artifact.format.to_string(),
+                    "source": artifact.url,
+                    "sha256": artifact.sha256,
+                    "checks": checks,
+                }),
+                out,
+            );
+            return Ok(());
+        }
+        println!("model: {graph} (linkml-yaml, {checks} checks)");
+        println!("source: {}", artifact.url);
+        return Ok(());
+    }
     let triples = onto::parse_triples(&bytes, artifact.format, Some(artifact.url.as_str()))?;
     let (ontology_iri, header_version) = onto::ontology_header(&triples);
     let imported = onto::import_triples(
@@ -1198,11 +1232,12 @@ fn cmd_onto_get(args: OntoGetArgs, db: Option<String>, out: Out) -> Result<()> {
 fn cmd_onto_list(db: Option<String>, out: Out) -> Result<()> {
     let store = open_store(db)?;
     let graphs = lb_memory::onto::list_ontologies(&store)?;
+    let models = lb_memory::onto::list_models(&store)?;
     if out.json {
-        print_json(&serde_json::json!({ "graphs": graphs }), out);
+        print_json(&serde_json::json!({ "graphs": graphs, "models": models }), out);
         return Ok(());
     }
-    if graphs.is_empty() {
+    if graphs.is_empty() && models.is_empty() {
         println!("(no graphs)");
         return Ok(());
     }
@@ -1213,6 +1248,12 @@ fn cmd_onto_list(db: Option<String>, out: Out) -> Result<()> {
             (None, _) => println!("{}", g.graph),
         }
         println!("    source: {}", g.source_url);
+    }
+    if !models.is_empty() {
+        println!("models:");
+        for m in &models {
+            println!("{}  {} ({})", m.graph, m.media_type, m.source_url);
+        }
     }
     Ok(())
 }

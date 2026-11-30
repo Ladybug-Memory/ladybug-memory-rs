@@ -57,7 +57,9 @@ Use for grounding entity types and relation names (check the
 `OntologyClass`/`OntologyProperty` nodes before inventing new labels).
 Memory facts and ontology graphs share the database file but never share
 tables; imports are refused when the graph already holds an ontology
-(re-run with `--replace` to refresh).
+(re-run with `--replace` to refresh). `--format linkml-yaml` stores a
+LinkML model as text (no graph); it compiles to Cypher checks that
+validate extracted entities/relations in place — see `constraints.rs`.
 
 ## Standing safeguards
 
