@@ -1,0 +1,57 @@
+name: CI
+
+# Lightweight by design: build + model-free tests only. No GLiNER snapshot
+# (~780 MB), no ONNX Runtime lib, no `lbm fetch-model` — `HF_HUB_OFFLINE=1`
+# makes any test that needs them fail fast instead of downloading.
+# (gliner-onnx's parity tests stay local-only for the same reason.)
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Keep in sync with the `lbug` dependency in crates/lb-memory/Cargo.toml.
+  LBUG_VERSION: "0.22.3"
+  # The lbug build script links shared (like .cargo/config.toml) against
+  # the prebuilt below; the host dylib must also be visible at runtime.
+  LBUG_SHARED: "1"
+  LBUG_LIBRARY_DIR: ${{ github.workspace }}/.cache/lbug-shared
+  LBUG_INCLUDE_DIR: ${{ github.workspace }}/.cache/lbug-shared
+  LD_LIBRARY_PATH: ${{ github.workspace }}/.cache/lbug-shared
+  HF_HUB_OFFLINE: "1"
+
+jobs:
+  build-test:
+    name: build + test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch prebuilt liblbug (shared)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch
+          crate_dir="$(echo ~/.cargo/registry/src/*/lbug-${LBUG_VERSION})"
+          LBUG_TARGET_DIR="${LBUG_LIBRARY_DIR}" \
+          LBUG_VERSION="${LBUG_VERSION}" \
+          LBUG_LIB_KIND=shared \
+          sh "${crate_dir}/scripts/download-liblbug.sh"
+
+      - name: Build lbm (release)
+        shell: bash
+        run: cargo build --release -p lbm
+
+      - name: Test lb-memory (release, offline)
+        shell: bash
+        run: cargo test --release -p lb-memory
