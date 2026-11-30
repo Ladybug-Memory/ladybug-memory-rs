@@ -6,7 +6,10 @@ name: CI
 # (gliner-onnx's parity tests stay local-only for the same reason.)
 
 on:
+  # pull_request covers PR branches (a push to a PR branch would otherwise
+  # run the same commit twice, once per event); push covers main itself.
   push:
+    branches: [main]
   pull_request:
 
 permissions:
