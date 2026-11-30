@@ -160,6 +160,26 @@ lbm auto-onto deprecate "Old name"     # retire without deleting history
 lbm auto-onto eval --k 3       # recall@k: native-vector vs lexical (the lift metric)
 ```
 
+Phase 1 of the learned ontology (the heuristic draft above is the
+starting point; expert use teaches the fusion):
+
+```sh
+lbm auto-onto ground "Who runs Apple?"   # also writes feedback #N (pending)
+lbm auto-onto feedback N --accept <hit-id>  # or --reject / --correct <hit-id>
+lbm auto-onto learn                         # fit fusion weights on adjudicated rows
+lbm auto-onto candidates                    # uncovered query terms (draft proposals) +
+                                            # certified-but-never-retrieved (stale) +
+                                            # alias count
+lbm auto-onto alias "iphone maker" Apple   # expert cue -> concept mapping (+bonus at grounding)
+```
+
+`learn` fits `score = w_vec·v + w_lex·l + w_cert·certified +
+w_alias·alias − w_dep·deprecated` by batch gradient descent over the
+adjudicated log (deterministic, warm-started); `ground` uses the fitted
+weights when present and says so in its steps. SQLite holds the audit
+rows, the weights, and the alias map — the symbolic side stays compact
+while the native HNSW index serves the semantic kNN.
+
 `draft` is idempotent (concepts merge by normalized name, synonyms
 grow, conflicts are reported instead of forked) and never demotes a
 certified entry. `ground` answers with the retrieval steps and checks

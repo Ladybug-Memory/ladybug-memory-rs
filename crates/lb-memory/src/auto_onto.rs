@@ -426,6 +426,27 @@ impl AutoVecDb {
                 "CREATE VIRTUAL TABLE IF NOT EXISTS auto_fts USING fts5(id, name, definition);",
             )
             .is_ok();
+        // Phase-1 learning loop: grounding audit trail, fitted fusion
+        // weights, and expert-registered cue -> concept aliases.
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ground_feedback(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               question TEXT NOT NULL,
+               hits TEXT NOT NULL DEFAULT '[]',
+               vec_via TEXT NOT NULL DEFAULT '',
+               weights TEXT NOT NULL DEFAULT '{}',
+               outcome TEXT NOT NULL DEFAULT 'pending',
+               accepted TEXT NOT NULL DEFAULT '[]',
+               created_at TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS fusion_weights(
+               name TEXT PRIMARY KEY, value REAL NOT NULL, updated_at TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS learned_aliases(
+               alias TEXT PRIMARY KEY, concept_id TEXT NOT NULL,
+               source TEXT NOT NULL DEFAULT 'expert', created_at TEXT NOT NULL DEFAULT ''
+             );",
+        )?;
         Ok(())
     }
 
@@ -625,6 +646,454 @@ pub fn sibling_auto_vec_path(db_path: &str) -> String {
         }
         _ => format!("{db_path}.auto_vec.sqlite"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 — learned ontology: feedback log, fitted fusion, mined aliases
+//
+// The draft is heuristic; learning closes the loop. Every `ground` call
+// appends an audit row (question, shown hits with per-source scores,
+// weights used); experts adjudicate it (`accepted` / `rejected` /
+// `corrected` + which hit ids were relevant); `learn_weights` fits the
+// fusion on that log; `mine_candidates` turns uncovered query terms
+// into draft proposals. Prototype scope throughout (see module docs).
+// ---------------------------------------------------------------------------
+
+/// Fusion weights: `score = w_vec*v + w_lex*l + w_cert*certified +
+/// w_alias*alias - w_dep*deprecated`. Fitted by [`learn_weights`];
+/// [`FusionWeights::defaults`] is the heuristic starting point.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FusionWeights {
+    pub w_vec: f32,
+    pub w_lex: f32,
+    pub w_cert: f32,
+    pub w_dep: f32,
+    pub w_alias: f32,
+}
+
+impl Default for FusionWeights {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+impl FusionWeights {
+    pub fn defaults() -> Self {
+        Self {
+            w_vec: 1.0,
+            w_lex: 0.5,
+            w_cert: 0.3,
+            w_dep: 0.5,
+            w_alias: 0.5,
+        }
+    }
+
+    fn dot(&self, v: f32, l: f32, cert: f32, dep: f32, alias: f32) -> f32 {
+        self.w_vec * v + self.w_lex * l + self.w_cert * cert - self.w_dep * dep
+            + self.w_alias * alias
+    }
+}
+
+/// One shown hit as logged: per-source components are kept so the fitter
+/// can re-weight them later (a fused score alone would not be learnable).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FeedbackHit {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub v: f32,
+    pub l: f32,
+    pub trust: String,
+    /// 1.0 when a learned alias fired for this hit on this question.
+    #[serde(default)]
+    pub alias: f32,
+}
+
+/// One grounding audit row.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FeedbackEntry {
+    pub id: i64,
+    pub question: String,
+    pub hits: Vec<FeedbackHit>,
+    pub vec_via: String,
+    pub weights: FusionWeights,
+    /// `pending` | `accepted` | `rejected` | `corrected`.
+    pub outcome: String,
+    /// Hit ids the expert judged relevant.
+    pub accepted: Vec<String>,
+}
+
+fn weights_from_json(s: &str) -> FusionWeights {
+    serde_json::from_str(s).unwrap_or_default()
+}
+
+/// Append a grounding audit row (outcome `pending`). Returns the row id
+/// the expert adjudicates later.
+pub fn log_feedback(
+    vecdb: &AutoVecDb,
+    question: &str,
+    hits: &[FeedbackHit],
+    vec_via: &str,
+    weights: &FusionWeights,
+) -> Result<i64> {
+    vecdb.conn.execute(
+        "INSERT INTO ground_feedback(question, hits, vec_via, weights, outcome, accepted, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'pending', '[]', datetime('now'))",
+        params![
+            question,
+            serde_json::to_string(hits).unwrap_or_else(|_| "[]".into()),
+            vec_via,
+            serde_json::to_string(weights).unwrap_or_else(|_| "{}".into()),
+        ],
+    )?;
+    Ok(vecdb.conn.last_insert_rowid())
+}
+
+/// Latest-first feedback rows.
+pub fn list_feedback(vecdb: &AutoVecDb, limit: usize) -> Result<Vec<FeedbackEntry>> {
+    let mut stmt = vecdb.conn.prepare(
+        "SELECT id, question, hits, vec_via, weights, outcome, accepted
+         FROM ground_feedback ORDER BY id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([limit.max(1) as i64], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows.flatten() {
+        out.push(FeedbackEntry {
+            id: r.0,
+            question: r.1,
+            hits: serde_json::from_str(&r.2).unwrap_or_default(),
+            vec_via: r.3,
+            weights: weights_from_json(&r.4),
+            outcome: r.5,
+            accepted: serde_json::from_str(&r.6).unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
+/// Adjudicate one audit row. `outcome` is `accepted` | `rejected` |
+/// `corrected`; `accepted` lists the relevant hit ids (empty for
+/// `rejected`). Returns false when the id does not exist.
+pub fn adjudicate_feedback(
+    vecdb: &AutoVecDb,
+    id: i64,
+    outcome: &str,
+    accepted: &[String],
+) -> Result<bool> {
+    if !["accepted", "rejected", "corrected"].contains(&outcome) {
+        return Err(anyhow::anyhow!(
+            "outcome must be accepted|rejected|corrected (got '{outcome}')"
+        ));
+    }
+    let n = vecdb.conn.execute(
+        "UPDATE ground_feedback SET outcome = ?1, accepted = ?2 WHERE id = ?3",
+        params![
+            outcome,
+            serde_json::to_string(accepted).unwrap_or_else(|_| "[]".into()),
+            id
+        ],
+    )?;
+    Ok(n > 0)
+}
+
+/// Currently fitted weights, or `None` when `learn_weights` never ran
+/// (callers fall back to [`FusionWeights::defaults`]).
+pub fn load_weights(vecdb: &AutoVecDb) -> Result<Option<FusionWeights>> {
+    let mut w = FusionWeights::defaults();
+    let mut any = false;
+    for (name, slot) in [
+        ("w_vec", &mut w.w_vec),
+        ("w_lex", &mut w.w_lex),
+        ("w_cert", &mut w.w_cert),
+        ("w_dep", &mut w.w_dep),
+        ("w_alias", &mut w.w_alias),
+    ] {
+        let v: Option<f64> = vecdb
+            .conn
+            .query_row("SELECT value FROM fusion_weights WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })
+            .ok();
+        if let Some(v) = v {
+            *slot = v as f32;
+            any = true;
+        }
+    }
+    Ok(any.then_some(w))
+}
+
+fn save_weights(vecdb: &AutoVecDb, w: &FusionWeights) -> Result<()> {
+    for (name, v) in [
+        ("w_vec", w.w_vec),
+        ("w_lex", w.w_lex),
+        ("w_cert", w.w_cert),
+        ("w_dep", w.w_dep),
+        ("w_alias", w.w_alias),
+    ] {
+        vecdb.conn.execute(
+            "INSERT INTO fusion_weights(name, value, updated_at) VALUES (?1, ?2, datetime('now'))
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+            params![name, v as f64],
+        )?;
+    }
+    Ok(())
+}
+
+/// What `learn_weights` fitted and how well it fits the log.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LearnReport {
+    pub n_feedback: usize,
+    pub n_examples: usize,
+    pub weights: FusionWeights,
+    /// Fraction of training hits ranked correctly (accepted above the
+    /// best rejected shown hit, per feedback row).
+    pub train_accuracy: f32,
+}
+
+/// Fit the fusion on adjudicated feedback (logistic regression, batch
+/// gradient descent, warm-started from the current weights —
+/// deterministic). Needs at least 2 labeled rows with at least one
+/// accepted and one rejected shown hit overall.
+pub fn learn_weights(vecdb: &AutoVecDb) -> Result<LearnReport> {
+    // (v, l, cert, dep, alias, label)
+    let mut examples: Vec<(f32, f32, f32, f32, f32, f32)> = Vec::new();
+    let mut n_feedback = 0;
+    for fb in list_feedback(vecdb, 10_000)? {
+        if fb.outcome == "pending" || fb.hits.is_empty() {
+            continue;
+        }
+        n_feedback += 1;
+        for h in &fb.hits {
+            let label = if fb.accepted.iter().any(|a| a == &h.id) {
+                1.0
+            } else {
+                0.0
+            };
+            examples.push((
+                h.v,
+                h.l,
+                f32::from(h.trust == TRUST_CERTIFIED),
+                f32::from(h.trust == TRUST_DEPRECATED),
+                h.alias,
+                label,
+            ));
+        }
+    }
+    let n_pos = examples.iter().filter(|e| e.5 > 0.5).count();
+    if n_feedback < 2 || n_pos == 0 || n_pos == examples.len() {
+        return Err(anyhow::anyhow!(
+            "need at least 2 adjudicated feedback rows with mixed labels (have {n_feedback} rows, {n_pos} positives)"
+        ));
+    }
+    let mut w = load_weights(vecdb)?.unwrap_or_default();
+    let mut params = [w.w_vec, w.w_lex, w.w_cert, w.w_dep, w.w_alias, 0.0];
+    // Batch GD on logistic loss + tiny L2. Small and deterministic.
+    for _ in 0..500 {
+        let mut grad = [0.0f32; 6];
+        for (v, l, c, d, a, y) in &examples {
+            let x = [*v, *l, *c, *d, *a, 1.0];
+            let z: f32 = params.iter().zip(x.iter()).map(|(p, f)| p * f).sum();
+            let p = 1.0 / (1.0 + (-z).exp());
+            let err = p - y;
+            for (g, f) in grad.iter_mut().zip(x.iter()) {
+                *g += err * f / examples.len() as f32;
+            }
+        }
+        for (p, g) in params.iter_mut().zip(grad.iter()) {
+            *p -= 0.5 * (*g + 1e-3 * *p);
+        }
+    }
+    w = FusionWeights {
+        w_vec: params[0],
+        w_lex: params[1],
+        w_cert: params[2],
+        w_dep: params[3],
+        w_alias: params[4],
+    };
+    save_weights(vecdb, &w)?;
+    // Train accuracy: per feedback row, every accepted hit must outscore
+    // every rejected shown hit under the fitted weights.
+    let mut rows_ok = 0;
+    let mut rows_total = 0;
+    for fb in list_feedback(vecdb, 10_000)? {
+        if fb.outcome == "pending" || fb.hits.is_empty() || fb.accepted.is_empty() {
+            continue;
+        }
+        rows_total += 1;
+        let score = |h: &FeedbackHit| {
+            w.dot(
+                h.v,
+                h.l,
+                f32::from(h.trust == TRUST_CERTIFIED),
+                f32::from(h.trust == TRUST_DEPRECATED),
+                h.alias,
+            )
+        };
+        let worst_acc = fb
+            .hits
+            .iter()
+            .filter(|h| fb.accepted.iter().any(|a| a == &h.id))
+            .map(score)
+            .fold(f32::INFINITY, f32::min);
+        let best_rej = fb
+            .hits
+            .iter()
+            .filter(|h| !fb.accepted.iter().any(|a| a == &h.id))
+            .map(score)
+            .fold(f32::NEG_INFINITY, f32::max);
+        if worst_acc > best_rej {
+            rows_ok += 1;
+        }
+    }
+    Ok(LearnReport {
+        n_feedback,
+        n_examples: examples.len(),
+        weights: w,
+        train_accuracy: if rows_total > 0 {
+            rows_ok as f32 / rows_total as f32
+        } else {
+            0.0
+        },
+    })
+}
+
+/// Register an expert cue → concept mapping ("iphone maker" → Apple).
+/// Consulted by [`ground_question`] as a bonus on top of the fitted
+/// fusion; fully auditable in `learned_aliases`. Returns the concept id.
+pub fn register_alias(store: &Store, vecdb: &AutoVecDb, alias: &str, concept: &str) -> Result<String> {
+    let alias = alias.trim().to_lowercase();
+    if alias.len() < 2 {
+        return Err(anyhow::anyhow!("alias too short"));
+    }
+    let want = normalize_name(concept);
+    let mut found: Option<(String, String)> = None;
+    for c in list_concepts(store, None)? {
+        if normalize_name(&c.name) == want || c.id == concept {
+            found = Some((c.id.clone(), c.name.clone()));
+            break;
+        }
+    }
+    if found.is_none() {
+        for m in list_metrics(store, None)? {
+            if normalize_name(&m.name) == want || m.id == concept {
+                found = Some((m.id.clone(), m.name.clone()));
+                break;
+            }
+        }
+    }
+    let (id, _name) = found
+        .ok_or_else(|| anyhow::anyhow!("no concept/metric named '{concept}' (draft first)"))?;
+    vecdb.conn.execute(
+        "INSERT INTO learned_aliases(alias, concept_id, source, created_at)
+         VALUES (?1, ?2, 'expert', datetime('now'))
+         ON CONFLICT(alias) DO UPDATE SET concept_id = excluded.concept_id",
+        params![alias, id],
+    )?;
+    Ok(id)
+}
+
+/// Expert aliases whose cue appears in the question (word match).
+/// Returns concept ids.
+fn alias_hits(vecdb: &AutoVecDb, question: &str) -> Vec<String> {
+    let q = format!(" {} ", question.to_lowercase());
+    let mut stmt = match vecdb
+        .conn
+        .prepare("SELECT alias, concept_id FROM learned_aliases")
+    {
+        Ok(s) => s,
+        Err(_) => return vec![],
+    };
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map(|m| m.flatten().collect())
+        .unwrap_or_default();
+    rows
+        .into_iter()
+        .filter(|(alias, _)| q.contains(alias.as_str()))
+        .map(|(_, id)| id)
+        .collect()
+}
+
+/// What the query log teaches: frequently asked-about terms no concept
+/// covers (draft proposals), certified concepts nothing ever retrieves
+/// (stale — demote or ground better), and the alias count.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CandidateReport {
+    pub uncovered: Vec<(String, i64)>,
+    pub stale_certified: Vec<String>,
+    pub learned_aliases: usize,
+    pub n_questions: usize,
+}
+
+const QUESTION_STOPWORDS: &[&str] = &[
+    "who", "what", "where", "when", "why", "how", "which", "whom", "whose",
+    "the", "and", "for", "are", "was", "were", "has", "have", "had",
+    "does", "doing", "done", "our", "with", "from", "into", "about",
+    "that", "this", "than", "then", "there", "their", "before", "after",
+    "since", "under", "over", "between", "certified", "approved", "official",
+];
+
+/// Mine logged questions for draft candidates and stale entries.
+pub fn mine_candidates(store: &Store, vecdb: &AutoVecDb, top_n: usize) -> Result<CandidateReport> {
+    ensure_auto_schema(store)?;    // Vocabulary of the governed layer (names + synonyms, lowered).
+    let mut vocab: Vec<String> = Vec::new();
+    for c in list_concepts(store, None)? {
+        vocab.push(c.name.to_lowercase());
+        vocab.extend(c.synonyms.iter().map(|s| s.to_lowercase()));
+    }
+    for m in list_metrics(store, None)? {
+        vocab.push(m.name.to_lowercase());
+    }
+    let covered = |tok: &str| vocab.iter().any(|v| v.contains(tok) || tok.contains(v.as_str()));
+    let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut n_questions = 0;
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for fb in list_feedback(vecdb, 10_000)? {
+        n_questions += 1;
+        for h in &fb.hits {
+            seen_ids.insert(h.id.clone());
+        }
+        for tok in fb
+            .question
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 2)
+            .filter(|w| !QUESTION_STOPWORDS.contains(w))
+        {
+            if !covered(tok) {
+                *counts.entry(tok.to_string()).or_default() += 1;
+            }
+        }
+    }
+    let mut uncovered: Vec<(String, i64)> = counts.into_iter().collect();
+    uncovered.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    uncovered.truncate(top_n.max(1));
+    // Certified but never retrieved: stale (demote or ground better).
+    let stale_certified: Vec<String> = list_concepts(store, Some(TRUST_CERTIFIED))?
+        .into_iter()
+        .filter(|c| !seen_ids.contains(&c.id))
+        .map(|c| c.name)
+        .collect();
+    let learned_aliases: i64 = vecdb
+        .conn
+        .query_row("SELECT COUNT(*) FROM learned_aliases", [], |r| r.get(0))
+        .unwrap_or(0);
+    Ok(CandidateReport {
+        uncovered,
+        stale_certified,
+        learned_aliases: learned_aliases.max(0) as usize,
+        n_questions,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1197,12 +1666,16 @@ pub struct GroundHit {
 pub struct Grounding {
     pub question: String,
     pub hits: Vec<GroundHit>,
-    /// Parameterized Cypher over the memory graph.
+    /// Parameterized Cypher over the memory graph (prototype sketch —
+    /// production text-to-Cypher belongs to a specialized model).
     pub cypher: String,
     /// SQLite sketch over the intake staging tables.
     pub sql: String,
     pub steps: Vec<String>,
     pub warnings: Vec<String>,
+    /// Audit row id for this grounding (`auto-onto feedback <id> ...`).
+    /// -1 when the log write failed.
+    pub feedback_id: i64,
 }
 
 pub fn ground_question(
@@ -1247,7 +1720,13 @@ pub fn ground_question(
         .search_lexical(question, None, top_k * 2)
         .unwrap_or_default();
 
-    // Fuse: vector cosine (weight 1.0, certified x1.2) + lexical (0.5).
+    // Fuse: learned linear model (or heuristic defaults before the
+    // first `learn`): score = w_vec*v + w_lex*l + w_cert*certified +
+    // w_alias*alias - w_dep*deprecated. Lexical always stays SQLite —
+    // the compact symbolic index ("runs" -> `ceo of`).
+    let weights = load_weights(vecdb).ok().flatten().unwrap_or_default();
+    let weights_learned = load_weights(vecdb).ok().flatten().is_some();
+    let alias_ids = alias_hits(vecdb, question);
     let trust_of = |id: &str| -> String {
         store
             .run_params(
@@ -1298,61 +1777,92 @@ pub fn ground_question(
         }
         (String::new(), String::new())
     };
-    let mut fused: HashMap<String, (String, f32)> = HashMap::new();
+    let mut fused: HashMap<String, (String, f32, f32)> = HashMap::new();
     for (id, name, s) in &vec_hits {
-        fused
-            .entry(id.clone())
-            .or_insert_with(|| (name.clone(), 0.0))
-            .1 += *s;
+        let e = fused.entry(id.clone()).or_insert_with(|| (name.clone(), 0.0, 0.0));
+        e.1 = *s;
     }
     for (id, name, s) in &lex_hits {
-        fused
-            .entry(id.clone())
-            .or_insert_with(|| (name.clone(), 0.0))
-            .1 += 0.5 * *s;
+        let e = fused.entry(id.clone()).or_insert_with(|| (name.clone(), 0.0, 0.0));
+        e.2 = *s;
     }
-    let mut hits: Vec<GroundHit> = fused
+    let mut scored: Vec<(GroundHit, f32, f32, f32)> = fused
         .into_iter()
-        .map(|(id, (name, mut score))| {
+        .map(|(id, (name, v, l))| {
             let trust = trust_of(&id);
-            if trust == TRUST_CERTIFIED {
-                score *= 1.2;
-            } else if trust == TRUST_DEPRECATED {
-                score *= 0.5;
-            }
+            let alias = f32::from(alias_ids.iter().any(|a| a == &id));
+            let score = weights.dot(
+                v,
+                l,
+                f32::from(trust == TRUST_CERTIFIED),
+                f32::from(trust == TRUST_DEPRECATED),
+                alias,
+            );
             let (kind, definition) = def_of(&id);
-            GroundHit {
-                kind,
-                id,
-                name,
-                score,
-                trust,
-                definition,
-            }
+            (
+                GroundHit {
+                    kind,
+                    id,
+                    name,
+                    score,
+                    trust,
+                    definition,
+                },
+                v,
+                l,
+                alias,
+            )
         })
         .collect();
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
-    hits.truncate(top_k);
-
-    // Query sketches from the top hits. A "certified"-style question
-    // hard-filters grounding to certified entries (never silently).
+    scored.sort_by(|a, b| b.0.score.partial_cmp(&a.0.score).unwrap());
+    scored.truncate(top_k);
+    // A "certified"-style question hard-filters grounding to certified
+    // entries (never silently) — before logging, so the audit trail
+    // records what was actually shown.
     let mut warnings: Vec<String> = Vec::new();
     if cert_only(question) {
-        let kept: Vec<GroundHit> =
-            hits.iter().filter(|h| h.trust == TRUST_CERTIFIED).cloned().collect();
-        if kept.is_empty() {
+        if scored.iter().any(|(h, _, _, _)| h.trust == TRUST_CERTIFIED) {
+            scored.retain(|(h, _, _, _)| h.trust == TRUST_CERTIFIED);
+        } else {
             warnings.push(
                 "question asks for certified context but none matched; showing drafts".into(),
             );
-        } else {
-            hits = kept;
         }
     }
+    // What the agent saw, with per-source components for the fitter.
+    let fb_hits: Vec<FeedbackHit> = scored
+        .iter()
+        .map(|(h, v, l, a)| FeedbackHit {
+            id: h.id.clone(),
+            name: h.name.clone(),
+            kind: h.kind.clone(),
+            v: *v,
+            l: *l,
+            trust: h.trust.clone(),
+            alias: *a,
+        })
+        .collect();
+    let hits: Vec<GroundHit> = scored.into_iter().map(|(h, _, _, _)| h).collect();
+
+    // Query sketches from the top hits.
     let (cypher, sql, mut sketch_warnings, mut sketch_steps) = sketches(store, question, &hits);
     warnings.append(&mut sketch_warnings);
+    // Audit trail for the learning loop: what was shown, under which
+    // weights. Experts adjudicate with `auto-onto feedback <id>`.
+    let feedback_id = log_feedback(vecdb, question, &fb_hits, vec_via, &weights).unwrap_or(-1);
     let mut steps = vec![format!(
-        "retrieved {} ontology entries (vector via {vec_via} + SQLite FTS/lexical, fused; certified x1.2)",
-        hits.len()
+        "retrieved {} ontology entries (vector via {vec_via} + SQLite FTS/lexical, {}; {})",
+        hits.len(),
+        if weights_learned {
+            "learned fusion"
+        } else {
+            "heuristic fusion (no fitted weights yet — run `auto-onto learn`)"
+        },
+        if feedback_id >= 0 {
+            format!("feedback #{feedback_id}")
+        } else {
+            "feedback log unavailable".to_string()
+        },
     )];
     if let Some(h) = hits.first() {
         steps.push(format!(
@@ -1368,6 +1878,23 @@ pub fn ground_question(
             h.score
         ));
     }
+    for id in &alias_ids {
+        let name = vec_hits
+            .iter()
+            .find(|(i, _, _)| i == id)
+            .map(|(_, n, _)| n.clone())
+            .or_else(|| {
+                lex_hits
+                    .iter()
+                    .find(|(i, _, _)| i == id)
+                    .map(|(_, n, _)| n.clone())
+            })
+            .unwrap_or_else(|| id.clone());
+        steps.push(format!(
+            "alias cue grounded '{name}' (+{:.2})",
+            weights.w_alias
+        ));
+    }
     steps.push("checked generated query against the catalog (concepts + relations exist)".into());
     steps.append(&mut sketch_steps);
     steps.push("returned SQL/Cypher with steps for audit".into());
@@ -1379,6 +1906,7 @@ pub fn ground_question(
         sql,
         steps,
         warnings,
+        feedback_id,
     })
 }
 
