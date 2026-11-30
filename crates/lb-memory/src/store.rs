@@ -20,6 +20,7 @@ const SCHEMA_STATEMENTS: &[&str] = &[
     "CREATE REL TABLE IF NOT EXISTS RelatesTo(FROM Entity TO Entity, memory_id INT64, relation_type STRING, confidence DOUBLE, valid_from STRING, valid_to STRING, tense STRING, viewpoint STRING, viewpoint_confidence DOUBLE)",
     "CREATE REL TABLE IF NOT EXISTS ConflictsWith(FROM Memory TO Memory, cues JSON, valid_from STRING, valid_to STRING, tense STRING, viewpoint STRING, viewpoint_confidence DOUBLE)",
     "CREATE REL TABLE IF NOT EXISTS Supersedes(FROM Memory TO Memory, reason STRING, valid_from STRING, valid_to STRING, tense STRING, viewpoint STRING, viewpoint_confidence DOUBLE)",
+    "CREATE NODE TABLE IF NOT EXISTS OntologyGraph(graph STRING PRIMARY KEY, iri STRING, version STRING, sourceUrl STRING, sha256 STRING, importedAt TIMESTAMP)",
 ];
 
 /// Edge metadata stamped on every relationship at write time.
@@ -160,6 +161,96 @@ impl Store {
             as_i64(&row[3])?,
             as_string(&row[4]).unwrap_or_default(),
         ))
+    }
+
+    // ---- native graphs (`CREATE GRAPH <name>`) ----
+    //
+    // The memory schema lives in the default (`main`) graph. Ontologies
+    // live in their own native graphs (see `crate::onto`), one per
+    // ontology, so their `OntologyClass` / `OntologyProperty` tables never
+    // collide with memory tables or with each other. Every statement here
+    // opens one connection per call; [`Self::with_graph`] holds a single
+    // connection across `USE GRAPH` + work, because the graph selection
+    // is per-connection session state.
+
+    /// Create a native graph. Idempotent: an existing name is a no-op.
+    /// Names must fit `[A-Za-z_][A-Za-z0-9_]*` (`main` is reserved);
+    /// see `crate::onto::sanitize_graph_name` for taming arbitrary
+    /// ontology names into this form.
+    pub fn ensure_graph(&self, graph: &str) -> Result<()> {
+        validate_graph_name(graph)?;
+        match self.run(&format!("CREATE GRAPH {graph}"), vec![]) {
+            Ok(_) => Ok(()),
+            Err(e) if e.to_string().contains("already exists") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Drop a native graph and everything in it.
+    pub fn drop_graph(&self, graph: &str) -> Result<()> {
+        validate_graph_name(graph)?;
+        if graph.eq_ignore_ascii_case("main") {
+            return Err(anyhow!("cannot drop the main graph"));
+        }
+        self.run(&format!("DROP GRAPH {graph}"), vec![])?
+            .into_iter()
+            .for_each(drop);
+        Ok(())
+    }
+
+    /// Every native graph in the database (including `main`).
+    ///
+    /// `SHOW_GRAPHS` also reports each table of the current graph as a
+    /// subgraph, so table names (from `SHOW_TABLES`) are filtered out —
+    /// what remains are the graphs made with `CREATE GRAPH`. (A graph
+    /// that shares its name with a `main`-graph table is hidden too;
+    /// don't do that.)
+    pub fn list_graphs(&self) -> Result<Vec<GraphInfo>> {
+        // SHOW_TABLES columns are (id, name, kind, database, …).
+        let tables: std::collections::BTreeSet<String> = self
+            .run("CALL show_tables() RETURN *", vec![])?
+            .iter()
+            .filter_map(|r| r.get(1).and_then(|v| as_string(v).ok()))
+            .collect();
+        let mut out = Vec::new();
+        for row in self.run("CALL show_graphs() RETURN *", vec![])? {
+            let name = as_string(row.first().context("show_graphs: missing name")?)?;
+            if tables.contains(&name) {
+                continue;
+            }
+            out.push(GraphInfo {
+                name,
+                graph_type: row.get(1).map(as_string).transpose()?.unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Run `f` on one connection already switched to `graph`
+    /// (`USE GRAPH <graph>` first), then switch back to `main`.
+    ///
+    /// The graph selection is **database-global**, not per-connection:
+    /// every later [`Self::run`] would otherwise keep writing into
+    /// `graph`. The switch-back runs even when `f` fails. Graph work is
+    /// therefore serialized — don't interleave `with_graph` calls across
+    /// threads (the CLI never does).
+    pub fn with_graph<T>(
+        &self,
+        graph: &str,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        validate_graph_name(graph)?;
+        let conn = self.conn()?;
+        conn.query(&format!("USE GRAPH {graph}"))?.for_each(drop);
+        let result = f(&conn);
+        // Restore even on failure; a failed restore masks nothing since
+        // the caller's error (if any) is returned.
+        let restored = conn.query("USE GRAPH main").map(|r| r.for_each(drop));
+        match (result, restored) {
+            (r, Ok(())) => r,
+            (Ok(_), Err(e)) => Err(anyhow!("failed to switch back to main graph: {e}")),
+            (Err(e), Err(_)) => Err(e),
+        }
     }
 
     fn conn(&self) -> Result<Connection<'_>> {
@@ -1292,6 +1383,112 @@ impl Store {
 }
 
 /// Escape a filesystem path for embedding in a single-quoted Cypher literal.
+/// One native graph in the database (see [`Store::list_graphs`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GraphInfo {
+    /// Graph name (`main` is the default graph holding memory tables).
+    pub name: String,
+    /// Engine graph kind (`STANDARD`, `ANY`, …).
+    pub graph_type: String,
+}
+
+/// A native graph name must fit `[A-Za-z_][A-Za-z0-9_]*`. Tame
+/// arbitrary ontology names with `crate::onto::sanitize_graph_name`.
+fn validate_graph_name(graph: &str) -> Result<()> {
+    let mut chars = graph.chars();
+    let ok = match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "invalid graph name '{graph}' (want [A-Za-z_][A-Za-z0-9_]*); pass --graph <name>"
+        ))
+    }
+}
+
+/// One registered ontology graph: which native graph holds which
+/// artifact (see [`Store::ontology_graphs`]). Lives in the default
+/// (`main`) graph, mirroring ontobug's `SchemaEntry` registry.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OntologyGraphRecord {
+    /// Native graph name.
+    pub graph: String,
+    /// The `owl:Ontology` IRI the artifact declares ("" when unknown).
+    pub iri: String,
+    /// Recorded version ("" when unknown).
+    pub version: String,
+    /// The artifact URL the bytes came from.
+    pub source_url: String,
+    /// SHA-256 of the downloaded bytes.
+    pub sha256: String,
+}
+
+impl Store {
+    /// Record (or refresh) an ontology graph registration in `main`.
+    /// Called by the ontology importer after a successful projection;
+    /// `importedAt` is stamped by the engine.
+    pub fn upsert_ontology_graph(
+        &self,
+        graph: &str,
+        iri: &str,
+        version: &str,
+        source_url: &str,
+        sha256: &str,
+    ) -> Result<()> {
+        validate_graph_name(graph)?;
+        let now = Value::Timestamp(time::OffsetDateTime::now_utc());
+        self.run(
+            "MATCH (o:OntologyGraph) WHERE o.graph = $graph DETACH DELETE o",
+            vec![("graph", Value::String(graph.to_string()))],
+        )?;
+        self.run(
+            "CREATE (o:OntologyGraph {graph: $graph, iri: $iri, version: $version, sourceUrl: $url, sha256: $sha256, importedAt: $now})",
+            vec![
+                ("graph", Value::String(graph.to_string())),
+                ("iri", Value::String(iri.to_string())),
+                ("version", Value::String(version.to_string())),
+                ("url", Value::String(source_url.to_string())),
+                ("sha256", Value::String(sha256.to_string())),
+                ("now", now),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Forget an ontology graph registration (the graph itself is
+    /// untouched — see `crate::onto::drop_ontology_graph` for both).
+    pub fn remove_ontology_graph(&self, graph: &str) -> Result<()> {
+        self.run(
+            "MATCH (o:OntologyGraph) WHERE o.graph = $graph DETACH DELETE o",
+            vec![("graph", Value::String(graph.to_string()))],
+        )?;
+        Ok(())
+    }
+
+    /// Every registered ontology graph, ordered by graph name.
+    pub fn ontology_graphs(&self) -> Result<Vec<OntologyGraphRecord>> {
+        let mut out = Vec::new();
+        for row in self.run(
+            "MATCH (o:OntologyGraph) RETURN o.graph AS graph, o.iri AS iri, o.version AS version, o.sourceUrl AS url, o.sha256 AS sha ORDER BY graph",
+            vec![],
+        )? {
+            out.push(OntologyGraphRecord {
+                graph: as_string(&row[0])?,
+                iri: as_string(&row[1]).unwrap_or_default(),
+                version: as_string(&row[2]).unwrap_or_default(),
+                source_url: as_string(&row[3]).unwrap_or_default(),
+                sha256: as_string(&row[4]).unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+}
+
 fn cypher_path_lit(path: &str) -> String {
     path.replace('\\', "\\\\").replace('\'', "''")
 }

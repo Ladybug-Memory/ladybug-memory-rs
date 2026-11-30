@@ -98,6 +98,32 @@ global recall deliberately ignore `PI_SESSION_ID` (it is set inside agent
 shells and would otherwise filter everything out); the session is still
 *recorded* in provenance.
 
+## Ontologies (`lbm onto`)
+
+Search [ohi.dev](https://ohi.dev) and project an ontology into its own
+native property graph (`CREATE GRAPH <ontology>`), with the same
+class/property/subclass/domain projection as
+[ontobug](https://github.com/Volland/ontobug) — but in a native graph per
+ontology instead of shared triple tables:
+
+```sh
+lbm onto search sensors
+lbm onto get w3c/sosa@2017              # -> graph `w3c_sosa` (345 triples, 16 classes, 37 properties)
+lbm onto get w3c/sosa@2017 --graph sosa # explicit graph name
+lbm onto get w3c/sosa@2017 --format owl-rdfxml
+lbm onto list                             # graphs + ontology IRI/version/source
+lbm onto get w3c/sosa@2017 --replace     # re-import (drop + refresh)
+lbm onto drop sosa
+```
+
+`get` inspects the publication, downloads the preferred RDF artifact
+(turtle first, SHA-256-verified against the catalog), parses it, and
+writes `OntologyClass` / `OntologyProperty` / `Ontology` nodes with
+`SUBCLASS_OF` / `EQUIVALENT_CLASS` / `DOMAIN` / `RANGE` edges. The
+`OntologyGraph` registry in `main` records which graph holds which
+artifact (`onto list` reads it — one query, no graph switching).
+Re-importing without `--replace` errors instead of doubling nodes.
+
 ## SQLite-first ingestion (`--via-sqlite`)
 
 Every `remember` is first a **SQLite row**. The intake database lives next
