@@ -14,6 +14,7 @@ oxrdf = "=0.3.4"
 oxrdfio = "=0.2.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml = "0.9"
 sha2 = ">=0.10,<0.11"
 regex = "1.11"
 time = { version = "0.3", features = ["formatting", "parsing"] }

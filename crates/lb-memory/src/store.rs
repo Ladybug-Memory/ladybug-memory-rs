@@ -21,6 +21,7 @@ const SCHEMA_STATEMENTS: &[&str] = &[
     "CREATE REL TABLE IF NOT EXISTS ConflictsWith(FROM Memory TO Memory, cues JSON, valid_from STRING, valid_to STRING, tense STRING, viewpoint STRING, viewpoint_confidence DOUBLE)",
     "CREATE REL TABLE IF NOT EXISTS Supersedes(FROM Memory TO Memory, reason STRING, valid_from STRING, valid_to STRING, tense STRING, viewpoint STRING, viewpoint_confidence DOUBLE)",
     "CREATE NODE TABLE IF NOT EXISTS OntologyGraph(graph STRING PRIMARY KEY, iri STRING, version STRING, sourceUrl STRING, sha256 STRING, importedAt TIMESTAMP)",
+    "CREATE NODE TABLE IF NOT EXISTS ConstraintModel(graph STRING PRIMARY KEY, mediaType STRING, content STRING, sourceUrl STRING, sha256 STRING, importedAt TIMESTAMP)",
 ];
 
 /// Edge metadata stamped on every relationship at write time.
@@ -97,6 +98,12 @@ impl Store {
     /// `sqlite` extension's `CALL sqlite_sync`).
     pub fn run_cypher(&self, cypher: &str) -> Result<Vec<Vec<Value>>> {
         self.run(cypher, vec![])
+    }
+
+    /// Parameterized Cypher on the default (`main`) graph: the workhorse
+    /// for callers running generated queries (constraint checks, …).
+    pub fn run_params(&self, cypher: &str, params: Vec<(&str, Value)>) -> Result<Vec<Vec<Value>>> {
+        self.run(cypher, params)
     }
 
     /// Fetch the `sqlite` extension the official way: `INSTALL sqlite`
@@ -1481,6 +1488,101 @@ impl Store {
                 graph: as_string(&row[0])?,
                 iri: as_string(&row[1]).unwrap_or_default(),
                 version: as_string(&row[2]).unwrap_or_default(),
+                source_url: as_string(&row[3]).unwrap_or_default(),
+                sha256: as_string(&row[4]).unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// One stored constraint model: a LinkML schema fetched from the
+/// catalog, kept as text in `main` next to the ontology registry. The
+/// `graph` key shares its namespace with ontology graphs on purpose: one
+/// name, one source of constraints, whether they came from OWL or LinkML.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ConstraintModelRecord {
+    /// Constraint key (same defaulting as ontology graphs).
+    pub graph: String,
+    /// Catalog format (`linkml-yaml`, …).
+    pub media_type: String,
+    /// The model text.
+    pub content: String,
+    /// The artifact URL the bytes came from.
+    pub source_url: String,
+    /// SHA-256 of the downloaded bytes.
+    pub sha256: String,
+}
+
+impl Store {
+    /// Record (or refresh) a constraint model in `main`. Called by
+    /// `onto get --format linkml-yaml`; `importedAt` is stamped by the
+    /// engine. Unlike ontology import this creates no graph — the model
+    /// is translated to Cypher checks at validate time (see
+    /// `crate::constraints`).
+    pub fn upsert_constraint_model(
+        &self,
+        graph: &str,
+        media_type: &str,
+        content: &str,
+        source_url: &str,
+        sha256: &str,
+    ) -> Result<()> {
+        validate_graph_name(graph)?;
+        let now = Value::Timestamp(time::OffsetDateTime::now_utc());
+        self.run(
+            "MATCH (o:ConstraintModel) WHERE o.graph = $graph DETACH DELETE o",
+            vec![("graph", Value::String(graph.to_string()))],
+        )?;
+        self.run(
+            "CREATE (o:ConstraintModel {graph: $graph, mediaType: $media, content: $content, sourceUrl: $url, sha256: $sha256, importedAt: $now})",
+            vec![
+                ("graph", Value::String(graph.to_string())),
+                ("media", Value::String(media_type.to_string())),
+                ("content", Value::String(content.to_string())),
+                ("url", Value::String(source_url.to_string())),
+                ("sha256", Value::String(sha256.to_string())),
+                ("now", now),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Forget a constraint model (no graph is touched — models own none).
+    pub fn remove_constraint_model(&self, graph: &str) -> Result<()> {
+        self.run(
+            "MATCH (o:ConstraintModel) WHERE o.graph = $graph DETACH DELETE o",
+            vec![("graph", Value::String(graph.to_string()))],
+        )?;
+        Ok(())
+    }
+
+    /// One constraint model by key.
+    pub fn constraint_model(&self, graph: &str) -> Result<Option<ConstraintModelRecord>> {
+        let rows = self.run(
+            "MATCH (o:ConstraintModel) WHERE o.graph = $graph RETURN o.graph AS graph, o.mediaType AS media, o.content AS content, o.sourceUrl AS url, o.sha256 AS sha LIMIT 1",
+            vec![("graph", Value::String(graph.to_string()))],
+        )?;
+        Ok(rows.into_iter().next().map(|row| ConstraintModelRecord {
+            graph: as_string(&row[0]).unwrap_or_default(),
+            media_type: as_string(&row[1]).unwrap_or_default(),
+            content: as_string(&row[2]).unwrap_or_default(),
+            source_url: as_string(&row[3]).unwrap_or_default(),
+            sha256: as_string(&row[4]).unwrap_or_default(),
+        }))
+    }
+
+    /// Every stored constraint model, ordered by key.
+    pub fn constraint_models(&self) -> Result<Vec<ConstraintModelRecord>> {
+        let mut out = Vec::new();
+        for row in self.run(
+            "MATCH (o:ConstraintModel) RETURN o.graph AS graph, o.mediaType AS media, o.content AS content, o.sourceUrl AS url, o.sha256 AS sha ORDER BY graph",
+            vec![],
+        )? {
+            out.push(ConstraintModelRecord {
+                graph: as_string(&row[0])?,
+                media_type: as_string(&row[1]).unwrap_or_default(),
+                content: as_string(&row[2]).unwrap_or_default(),
                 source_url: as_string(&row[3]).unwrap_or_default(),
                 sha256: as_string(&row[4]).unwrap_or_default(),
             });

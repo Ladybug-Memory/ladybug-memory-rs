@@ -22,10 +22,11 @@
 //! - `SUBCLASS_OF / EQUIVALENT_CLASS (OntologyClass -> OntologyClass)`
 //! - `DOMAIN / RANGE (OntologyProperty -> OntologyClass)`
 //!
-//! Only RDF artifacts are importable (`owl-turtle`, `owl-rdfxml`,
-//! `rdfs-turtle`, `shacl-turtle`); LinkML/Ossie YAML artifacts resolve
-//! names, not triples, so `--format linkml-yaml` is rejected with the
-//! RDF formats listed.
+//! RDF artifacts (`owl-turtle`, `owl-rdfxml`, `rdfs-turtle`,
+//! `shacl-turtle`) project into the graph; `linkml-yaml` stores the model
+//! text for Cypher-native constraint checks (see `crate::constraints`) —
+//! validation runs on LadybugDB, never on an RDF export. Ossie YAML is
+//! rejected (no constraint mapping).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -357,6 +358,48 @@ pub fn list_ontologies(store: &Store) -> Result<Vec<OntologySummary>> {
         .collect())
 }
 
+/// One stored LinkML constraint model.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ModelSummary {
+    /// Constraint key (same defaulting as ontology graphs).
+    pub graph: String,
+    /// Catalog format (`linkml-yaml`).
+    pub media_type: String,
+    /// The artifact URL the bytes came from.
+    pub source_url: String,
+    /// SHA-256 of the downloaded bytes.
+    pub sha256: String,
+}
+
+/// Every stored LinkML model.
+pub fn list_models(store: &Store) -> Result<Vec<ModelSummary>> {
+    Ok(store
+        .constraint_models()?
+        .into_iter()
+        .map(|r| ModelSummary {
+            graph: r.graph,
+            media_type: r.media_type,
+            source_url: r.source_url,
+            sha256: r.sha256,
+        })
+        .collect())
+}
+
+/// Store a downloaded LinkML model under `graph` (no graph is created —
+/// models translate to Cypher checks at validate time).
+pub fn store_model(
+    store: &Store,
+    graph: &str,
+    media_type: &str,
+    content: &str,
+    source_url: &str,
+    sha256: &str,
+) -> Result<()> {
+    // Fail fast on models the check compiler cannot read.
+    crate::constraints::suite_from_linkml(graph, content)?;
+    store.upsert_constraint_model(graph, media_type, content, source_url, sha256)
+}
+
 /// Drop a native graph and forget its registry row. Missing graphs are a
 /// no-op for the registry half; a missing *graph* still errors unless the
 /// row was already stale (dropped out-of-band), in which case only the
@@ -368,6 +411,8 @@ pub fn drop_ontology_graph(store: &Store, graph: &str) -> Result<()> {
         Err(e) => return Err(e),
     }
     store.remove_ontology_graph(graph)?;
+    // Models own no graph; forgetting the row is the whole drop.
+    store.remove_constraint_model(graph)?;
     Ok(())
 }
 

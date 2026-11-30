@@ -124,6 +124,14 @@ writes `OntologyClass` / `OntologyProperty` / `Ontology` nodes with
 artifact (`onto list` reads it — one query, no graph switching).
 Re-importing without `--replace` errors instead of doubling nodes.
 
+LinkML models (`--format linkml-yaml`) store as text instead of
+projecting — no graph is created. They compile to Cypher-native
+constraint checks over the memory graph (domain/range, required
+participation, at-most-one cardinality), with the same checks derivable
+from an imported OWL ontology's `DOMAIN` / `RANGE` edges. Validation
+runs on LadybugDB directly; there is no RDF export. Stored models show
+up under `onto list` as `models:`.
+
 ## SQLite-first ingestion (`--via-sqlite`)
 
 Every `remember` is first a **SQLite row**. The intake database lives next
