@@ -15,6 +15,8 @@
 //! lbm search "python" --json
 //! lbm onto search sensors
 //! lbm onto get w3c/sosa@2017 --graph sosa
+//! lbm auto-onto draft                    # governed concepts/metrics from the memory graph
+//! lbm auto-onto ground "Who runs Apple?" # trusted context + Cypher/SQL + steps
 //! lbm forget "python"            # lists matches; --apply deletes
 //! lbm tour --json
 //! lbm status
@@ -81,6 +83,10 @@ enum Commands {
     Review(ReviewArgs),
     /// Search ohi.dev and import ontologies as native property graphs.
     Onto(OntoCli),
+    /// Drafted business ontology over the memory graph (Auto-Ontology style):
+    /// concepts/metrics in LadybugDB, vectors in SQLite.
+    #[command(name = "auto-onto")]
+    AutoOnto(AutoOntoCli),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -331,6 +337,92 @@ struct OntoDropArgs {
     graph: String,
 }
 
+#[derive(clap::Args)]
+struct AutoOntoCli {
+    #[command(subcommand)]
+    command: AutoOntoCommands,
+}
+
+#[derive(Subcommand)]
+enum AutoOntoCommands {
+    /// Draft AutoConcepts/AutoMetrics from the memory graph, relation
+    /// inventory, imported ontologies and LinkML models (idempotent).
+    Draft(AutoDraftArgs),
+    /// List governed concepts/metrics, optionally filtered by trust.
+    List(AutoListArgs),
+    /// Ground a business question: ranked concepts + prototype Cypher/SQL sketches + steps.
+    /// (General text-to-query is best left to a specialized model fed with this grounding.)
+    Ground(AutoGroundArgs),
+    /// Promote a concept/metric to certified (expert judgment).
+    Certify(AutoNameArgs),
+    /// Retire a concept/metric.
+    Deprecate(AutoNameArgs),
+    /// Recall@k of native-vector grounding vs the lexical baseline.
+    Eval(AutoEvalArgs),
+}
+
+#[derive(clap::Args)]
+struct AutoDraftArgs {
+    /// Top-N entities by mentions promoted to instance concepts.
+    #[arg(long, default_value_t = 50)]
+    top: usize,
+    /// Skip the metric-cue heuristic over memory contents.
+    #[arg(long)]
+    no_metrics: bool,
+    /// Path to the GLiNER model snapshot (default LB_MEMORY_SNAPSHOT, else cache).
+    #[arg(long, value_name = "PATH")]
+    snapshot: Option<String>,
+    /// Vec-db override (default: <stem>.auto_vec.sqlite sibling of the db).
+    #[arg(long, value_name = "PATH")]
+    vec_db: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct AutoListArgs {
+    /// Filter by trust: draft|certified|deprecated (default: all).
+    #[arg(long, value_name = "TRUST")]
+    trust: Option<String>,
+    /// Include metrics as well as concepts.
+    #[arg(long)]
+    metrics: bool,
+}
+
+#[derive(clap::Args)]
+struct AutoGroundArgs {
+    /// Business question (joined with spaces). Empty reads stdin instead.
+    #[arg(value_name = "QUESTION")]
+    question: Vec<String>,
+    /// Max ontology entries to return.
+    #[arg(long, default_value_t = 5)]
+    top: usize,
+    /// Path to the GLiNER model snapshot (default LB_MEMORY_SNAPSHOT, else cache).
+    #[arg(long, value_name = "PATH")]
+    snapshot: Option<String>,
+    /// Vec-db override (default: <stem>.auto_vec.sqlite sibling of the db).
+    #[arg(long, value_name = "PATH")]
+    vec_db: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct AutoNameArgs {
+    /// Concept/metric name or id.
+    #[arg(value_name = "NAME")]
+    name: String,
+}
+
+#[derive(clap::Args)]
+struct AutoEvalArgs {
+    /// Recall depth.
+    #[arg(long, default_value_t = 3)]
+    k: usize,
+    /// Path to the GLiNER model snapshot (default LB_MEMORY_SNAPSHOT, else cache).
+    #[arg(long, value_name = "PATH")]
+    snapshot: Option<String>,
+    /// Vec-db override (default: <stem>.auto_vec.sqlite sibling of the db).
+    #[arg(long, value_name = "PATH")]
+    vec_db: Option<String>,
+}
+
 /// Output flags threaded through every command.
 #[derive(Clone, Copy)]
 struct Out {
@@ -491,6 +583,7 @@ fn main() -> Result<()> {
         Commands::Status(a) => cmd_status(a, db, out),
         Commands::Review(a) => cmd_review(a, db, out),
         Commands::Onto(a) => cmd_onto(a, db, out),
+        Commands::AutoOnto(a) => cmd_auto_onto(a, db, out),
     }
 }
 
@@ -1265,6 +1358,184 @@ fn cmd_onto_drop(args: OntoDropArgs, db: Option<String>, out: Out) -> Result<()>
         print_json(&serde_json::json!({ "dropped": args.graph }), out);
     } else {
         println!("dropped graph {}", args.graph);
+    }
+    Ok(())
+}
+fn auto_extractor(snapshot: Option<String>) -> Result<Box<dyn lb_memory::model::Extractor>> {
+    let path = snapshot.unwrap_or_else(default_snapshot);
+    if lb_memory::fetch::is_loadable(std::path::Path::new(&path)) {
+        Ok(Box::new(GlinerExtractor::new(path)))
+    } else {
+        Ok(Box::new(lb_memory::auto_onto::HashExtractor))
+    }
+}
+
+fn open_auto_vec(store: &Store, override_path: Option<String>) -> Result<lb_memory::auto_onto::AutoVecDb> {    if let Some(p) = override_path {
+        lb_memory::auto_onto::AutoVecDb::open(&p)
+            .with_context(|| format!("opening {p}"))
+    } else {
+        lb_memory::auto_onto::AutoVecDb::open_for_store(store)
+    }
+}
+
+fn cmd_auto_onto(args: AutoOntoCli, db: Option<String>, out: Out) -> Result<()> {
+    match args.command {
+        AutoOntoCommands::Draft(a) => cmd_auto_draft(a, db, out),
+        AutoOntoCommands::List(a) => cmd_auto_list(a, db, out),
+        AutoOntoCommands::Ground(a) => cmd_auto_ground(a, db, out),
+        AutoOntoCommands::Certify(a) => cmd_auto_certify(a, db, out, false),
+        AutoOntoCommands::Deprecate(a) => cmd_auto_certify(a, db, out, true),
+        AutoOntoCommands::Eval(a) => cmd_auto_eval(a, db, out),
+    }
+}
+
+fn cmd_auto_draft(args: AutoDraftArgs, db: Option<String>, out: Out) -> Result<()> {
+    let store = open_store(db)?;
+    let vecdb = open_auto_vec(&store, args.vec_db)?;
+    let mut extractor = auto_extractor(args.snapshot)?;
+    let report = lb_memory::auto_onto::draft_ontology(
+        &store,
+        &vecdb,
+        extractor.as_mut(),
+        &lb_memory::auto_onto::DraftOptions {
+            top_entities: args.top,
+            include_metrics: !args.no_metrics,
+        },
+    )?;
+    if out.json {
+        print_json(
+            &serde_json::json!({
+                "concepts": report.concepts, "metrics": report.metrics,
+                "relationships": report.relationships, "groundings": report.groundings,
+                "evidence": report.evidence, "conflicts": report.conflicts,
+                "vec_db": vecdb.path,
+            }),
+            out,
+        );
+        return Ok(());
+    }
+    println!(
+        "drafted {} concepts, {} metrics, {} relationships ({} grounded, {} evidence)",
+        report.concepts, report.metrics, report.relationships, report.groundings, report.evidence
+    );
+    println!("vectors: {}", vecdb.path);
+    for c in &report.conflicts {
+        println!("conflict: {c}");
+    }
+    Ok(())
+}
+
+fn cmd_auto_list(args: AutoListArgs, db: Option<String>, out: Out) -> Result<()> {
+    let store = open_store(db)?;
+    lb_memory::auto_onto::ensure_auto_schema(&store)?;
+    let trust = args.trust.as_deref();
+    let concepts = lb_memory::auto_onto::list_concepts(&store, trust)?;
+    let metrics = if args.metrics {
+        lb_memory::auto_onto::list_metrics(&store, trust)?
+    } else {
+        vec![]
+    };
+    if out.json {
+        print_json(&serde_json::json!({ "concepts": concepts, "metrics": metrics }), out);
+        return Ok(());
+    }
+    if concepts.is_empty() && metrics.is_empty() {
+        println!("(empty — run `lbm auto-onto draft` first)");
+        return Ok(());
+    }
+    for c in &concepts {
+        println!("{} [{}|{}] — {}", c.name, c.domain, c.trust, c.definition);
+    }
+    for m in &metrics {
+        println!("metric {} [{}] — {} ({})", m.name, m.trust, m.definition, m.formula);
+    }
+    Ok(())
+}
+
+fn cmd_auto_ground(args: AutoGroundArgs, db: Option<String>, out: Out) -> Result<()> {
+    let question = read_text(&args.question)?;
+    if question.trim().is_empty() {
+        return Err(anyhow!("nothing to ground (empty question)"));
+    }
+    let store = open_store(db)?;
+    lb_memory::auto_onto::ensure_auto_schema(&store)?;
+    let vecdb = open_auto_vec(&store, args.vec_db)?;
+    let mut extractor = auto_extractor(args.snapshot)?;
+    let g = lb_memory::auto_onto::ground_question(&store, &vecdb, extractor.as_mut(), &question, args.top)?;
+    if out.json {
+        print_json(&serde_json::to_value(&g)?, out);
+        return Ok(());
+    }
+    if g.hits.is_empty() {
+        println!("(no ontology entries — run `lbm auto-onto draft` first)");
+        return Ok(());
+    }
+    for h in &g.hits {
+        println!("{} '{}' [{:.2}|{}]: {}", h.kind, h.name, h.score, h.trust, h.definition);
+    }
+    println!("\n-- cypher\n{}", g.cypher);
+    println!("\n-- sql\n{}", g.sql);
+    println!("\nsteps:");
+    for s in &g.steps {
+        println!("  - {s}");
+    }
+    for w in &g.warnings {
+        println!("warning: {w}");
+    }
+    Ok(())
+}
+
+fn cmd_auto_certify(args: AutoNameArgs, db: Option<String>, out: Out, retire: bool) -> Result<()> {
+    let store = open_store(db)?;
+    lb_memory::auto_onto::ensure_auto_schema(&store)?;
+    let ok = if retire {
+        lb_memory::auto_onto::deprecate(&store, &args.name)?
+    } else {
+        lb_memory::auto_onto::certify(&store, &args.name)?
+    };
+    if !ok {
+        return Err(anyhow!("no concept/metric named '{}'", args.name));
+    }
+    if out.json {
+        print_json(
+            &serde_json::json!({ "name": args.name, "trust": if retire { "deprecated" } else { "certified" } }),
+            out,
+        );
+    } else {
+        println!("{} -> {}", args.name, if retire { "deprecated" } else { "certified" });
+    }
+    Ok(())
+}
+
+fn cmd_auto_eval(args: AutoEvalArgs, db: Option<String>, out: Out) -> Result<()> {
+    let store = open_store(db)?;
+    lb_memory::auto_onto::ensure_auto_schema(&store)?;
+    let vecdb = open_auto_vec(&store, args.vec_db)?;
+    // Self-consistency golden set: each governed entry should retrieve
+    // itself by name. Measures the SQLite-vector lift over lexical.
+    let mut cases: Vec<(String, String)> = Vec::new();
+    for c in lb_memory::auto_onto::list_concepts(&store, None)? {
+        cases.push((c.name.clone(), c.id.clone()));
+    }
+    for m in lb_memory::auto_onto::list_metrics(&store, None)? {
+        cases.push((m.name.clone(), m.id.clone()));
+    }
+    if cases.is_empty() {
+        return Err(anyhow!("empty ontology — run `lbm auto-onto draft` first"));
+    }
+    let mut extractor = auto_extractor(args.snapshot)?;
+    let report =
+        lb_memory::auto_onto::eval_grounding(&vecdb, extractor.as_mut(), &cases, args.k)?;
+    if out.json {
+        print_json(&serde_json::to_value(&report)?, out);
+        return Ok(());
+    }
+    println!(
+        "recall@{} over {} entries: vector {:.2} vs lexical {:.2} (lift {:+.2})",
+        report.k, report.n, report.vector_recall, report.lexical_recall, report.lift
+    );
+    for m in report.misses.iter().take(10) {
+        println!("miss: {m}");
     }
     Ok(())
 }

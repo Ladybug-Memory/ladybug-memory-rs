@@ -106,6 +106,15 @@ impl Store {
         self.run(cypher, params)
     }
 
+    /// Unprepared Cypher (no `prepare` step): some extension write CALLs
+    /// (e.g. `CREATE_VECTOR_INDEX`, whose plan spans multiple internal
+    /// pipelines) are rejected by the prepare path with "prepare multiple
+    /// statements" but run fine via `query`. Read CALLs work either way.
+    pub fn run_unprepared(&self, cypher: &str) -> Result<Vec<Vec<Value>>> {
+        let conn = self.conn()?;
+        Ok(conn.query(cypher)?.collect())
+    }
+
     /// Fetch the `sqlite` extension the official way: `INSTALL sqlite`
     /// (idempotent — downloads the latest 0.22.x build from the extension
     /// repo into `~/.lbdb/extension` only when missing) then `LOAD sqlite`

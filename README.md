@@ -132,6 +132,46 @@ from an imported OWL ontology's `DOMAIN` / `RANGE` edges. Validation
 runs on LadybugDB directly; there is no RDF export. Stored models show
 up under `onto list` as `models:`.
 
+## Auto-ontology (`lbm auto-onto`)
+
+A governed business-concept layer drafted from the context already in
+the database — the same job as [NVIDIA's auto-ontology](https://github.com/NVIDIA/auto-ontology):
+what each business concept means, where it lives, how it connects, how
+to calculate it, and whether to trust it. The ontology itself lives in
+LadybugDB (`AutoConcept` / `AutoMetric` nodes with `CONCEPT_RELATES`,
+`METRIC_USES`, `CONCEPT_GROUNDS`, `METRIC_EVIDENCE` edges) — and so does
+the primary semantic index: each node carries an `embedding FLOAT[768]`
+property behind a native HNSW vector index (`INSTALL vector`, cosine),
+queried with `QUERY_VECTOR_INDEX` (multi-hop path planning, temporal
+predicates, and trust/status pushdown included in the sketches).
+SQLite keeps the *symbolic* index, where it stays more compact and
+efficient: cue → canonical-label maps ("runs" → `ceo of`),
+FTS over names/definitions, plus an `auto_vec` fallback cache
+(`<stem>.auto_vec.sqlite` sibling of the `.lbdb`) that keeps grounding
+working offline with zero extensions loaded:
+
+```sh
+lbm auto-onto draft            # entity types + top entities + RelatesTo inventory
+                               # + OWL/LinkML suites + metric cues -> concepts/metrics
+lbm auto-onto list --metrics   # human review of the draft
+lbm auto-onto ground "Who runs Apple?"   # ranked concepts + Cypher/SQL + steps
+lbm auto-onto certify Apple    # expert judgment: draft -> certified (re-draft keeps it)
+lbm auto-onto deprecate "Old name"     # retire without deleting history
+lbm auto-onto eval --k 3       # recall@k: native-vector vs lexical (the lift metric)
+```
+
+`draft` is idempotent (concepts merge by normalized name, synonyms
+grow, conflicts are reported instead of forked) and never demotes a
+certified entry. `ground` answers with the retrieval steps and checks
+every referenced concept/relation against the catalog before returning
+the query sketches, so agents (and reviewers) can audit them.
+The sketches are prototype templates — general text-to-Cypher/SQL is
+best left to a specialized model, with this grounding as its context
+and the catalog check as its validator.
+Embeddings come from the GLiNER head when the snapshot is on disk,
+else a deterministic hashed fallback — auto-onto commands never trigger
+a model download; re-draft after `lbm fetch-model` for model-space vectors.
+
 ## SQLite-first ingestion (`--via-sqlite`)
 
 Every `remember` is first a **SQLite row**. The intake database lives next

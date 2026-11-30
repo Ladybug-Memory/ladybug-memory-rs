@@ -1,5 +1,6 @@
 //! `lb-memory` — distilled-fact memory over LadybugDB.
 
+pub mod auto_onto;
 pub mod chunker;
 pub mod classify;
 pub mod conflicts;
