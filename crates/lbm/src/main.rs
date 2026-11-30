@@ -13,6 +13,8 @@
 //! lbm fetch-model                      # first-run setup: download the GLiNER snapshot (~780 MB)
 //! lbm demo [--db PATH] [--snapshot PATH]  # GPUI demo: chat left, live graph right
 //! lbm search "python" --json
+//! lbm onto search sensors
+//! lbm onto get w3c/sosa@2017 --graph sosa
 //! lbm forget "python"            # lists matches; --apply deletes
 //! lbm tour --json
 //! lbm status
@@ -77,6 +79,8 @@ enum Commands {
     Status(StatusArgs),
     /// List the needs_review + quarantined queue, or adjudicate one entry.
     Review(ReviewArgs),
+    /// Search ohi.dev and import ontologies as native property graphs.
+    Onto(OntoCli),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -242,6 +246,88 @@ struct DemoArgs {
     snapshot: Option<String>,
 }
 
+#[derive(clap::Args)]
+struct OntoCli {
+    #[command(subcommand)]
+    command: OntoCommands,
+}
+
+#[derive(Subcommand)]
+enum OntoCommands {
+    /// Search ohi.dev for ontologies by keyword.
+    Search(OntoSearchArgs),
+    /// Download an ontology and project it into a native graph
+    /// (`CREATE GRAPH <name>`). REFERENCE is `namespace/name[@version]`
+    /// (or a publication URL); the graph defaults to `{namespace}_{name}`.
+    Get(OntoGetArgs),
+    /// List native graphs in the database.
+    List,
+    /// Drop a native graph and everything in it.
+    Drop(OntoDropArgs),
+}
+
+#[derive(clap::Args)]
+struct OntoSearchArgs {
+    /// Query text (joined with spaces). Empty reads stdin instead.
+    #[arg(value_name = "QUERY")]
+    query: Vec<String>,
+
+    /// Max hits to print.
+    #[arg(long, default_value_t = 10)]
+    limit: usize,
+    /// Page number (1-based).
+    #[arg(long, default_value_t = 1)]
+    page: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OntoFormatArg {
+    /// OWL in Turtle syntax.
+    OwlTurtle,
+    /// OWL in RDF/XML syntax.
+    OwlRdfxml,
+    /// RDFS in Turtle syntax.
+    RdfsTurtle,
+    /// SHACL shapes in Turtle syntax.
+    ShaclTurtle,
+}
+
+impl OntoFormatArg {
+    fn as_ohi(self) -> lb_memory::onto::Format {
+        use lb_memory::onto::Format as F;
+        match self {
+            Self::OwlTurtle => F::OwlTurtle,
+            Self::OwlRdfxml => F::OwlRdfxml,
+            Self::RdfsTurtle => F::RdfsTurtle,
+            Self::ShaclTurtle => F::ShaclTurtle,
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct OntoGetArgs {
+    /// Ontology reference: `namespace/name[@version]`, or a publication URL.
+    #[arg(value_name = "REFERENCE")]
+    reference: String,
+
+    /// Artifact format to download (default: most faithful RDF artifact).
+    #[arg(long, value_enum)]
+    format: Option<OntoFormatArg>,
+    /// Native graph name (default: `{namespace}_{name}`, sanitized).
+    #[arg(long, value_name = "NAME")]
+    graph: Option<String>,
+    /// Drop the graph first when it already holds an ontology.
+    #[arg(long)]
+    replace: bool,
+}
+
+#[derive(clap::Args)]
+struct OntoDropArgs {
+    /// Native graph name to drop.
+    #[arg(value_name = "GRAPH")]
+    graph: String,
+}
+
 /// Output flags threaded through every command.
 #[derive(Clone, Copy)]
 struct Out {
@@ -401,6 +487,7 @@ fn main() -> Result<()> {
         Commands::Tour(a) => cmd_tour(a, db, out),
         Commands::Status(a) => cmd_status(a, db, out),
         Commands::Review(a) => cmd_review(a, db, out),
+        Commands::Onto(a) => cmd_onto(a, db, out),
     }
 }
 
@@ -984,6 +1071,159 @@ fn cmd_review(args: ReviewArgs, db: Option<String>, out: Out) -> Result<()> {
         for (other, cues) in store.conflicts_of(e.id).unwrap_or_default() {
             println!("    conflicts #{other}: {}", cues.join("; "));
         }
+    }
+    Ok(())
+}
+fn cmd_onto(args: OntoCli, db: Option<String>, out: Out) -> Result<()> {
+    match args.command {
+        OntoCommands::Search(a) => cmd_onto_search(a, out),
+        OntoCommands::Get(a) => cmd_onto_get(a, db, out),
+        OntoCommands::List => cmd_onto_list(db, out),
+        OntoCommands::Drop(a) => cmd_onto_drop(a, db, out),
+    }
+}
+
+fn cmd_onto_search(args: OntoSearchArgs, out: Out) -> Result<()> {
+    let query = read_text(&args.query)?;
+    if query.trim().is_empty() {
+        return Err(anyhow!("nothing to search for (empty query)"));
+    }
+    let limit = args.limit.clamp(1, 250) as i64;
+    let result = lb_memory::onto::search(&query, args.page, limit)?;
+    if out.json {
+        print_json(&serde_json::to_value(&result)?, out);
+        return Ok(());
+    }
+    println!(
+        "{} hits (page {}, {} per page)",
+        result.total, result.page, result.per_page
+    );
+    for h in &result.hits {
+        println!("{}/{}@{}  {}", h.namespace, h.name, h.version, h.title);
+        if !h.description.is_empty() {
+            println!("    {}", truncate(&h.description, 160));
+        }
+        println!(
+            "    formats: {}",
+            h.formats
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    // Char-boundary-safe truncation with an ellipsis marker.
+    let mut out: String = s.chars().take(max).collect();
+    if s.chars().count() > max {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+fn cmd_onto_get(args: OntoGetArgs, db: Option<String>, out: Out) -> Result<()> {
+    use lb_memory::onto;
+    // Resolve the graph first: `--graph` wins, else `{namespace}_{name}`.
+    let graph = match args.graph {
+        Some(g) => {
+            // Validate the charset up front (`CREATE GRAPH` would fail anyway).
+            onto::sanitize_graph_name(&g);
+            if g != onto::sanitize_graph_name(&g) {
+                return Err(anyhow!(
+                    "invalid --graph '{g}' (want [A-Za-z_][A-Za-z0-9_]*, e.g. {})",
+                    onto::graph_name_for_reference(&args.reference)
+                ));
+            }
+            g
+        }
+        None => onto::graph_name_for_reference(&args.reference),
+    };
+    let store = open_store(db)?;
+    if args.replace {
+        lb_memory::onto::drop_ontology_graph(&store, &graph)?;
+    }
+    // Inspect (metadata) -> pick artifact -> download (SHA-256 checked).
+    let pub_ = onto::inspect(&args.reference)?;
+    let artifact = onto::select_artifact(&pub_, args.format.map(|f| f.as_ohi()))?.clone();
+    let bytes = onto::download(&artifact)?;
+    let triples = onto::parse_triples(&bytes, artifact.format, Some(artifact.url.as_str()))?;
+    let (ontology_iri, header_version) = onto::ontology_header(&triples);
+    let imported = onto::import_triples(
+        &store,
+        &graph,
+        &triples,
+        &onto::OntologyMeta {
+            ontology_iri,
+            version: header_version.or(Some(pub_.version.clone())),
+            source_url: artifact.url.clone(),
+            sha256: artifact.sha256.clone(),
+        },
+    )?;
+    if out.json {
+        print_json(
+            &serde_json::json!({
+                "graph": imported.graph,
+                "ontology": imported.ontology_iri,
+                "version": imported.version,
+                "source": artifact.url,
+                "sha256": artifact.sha256,
+                "triples": triples.len(),
+                "classes": imported.classes,
+                "properties": imported.properties,
+                "edges": imported.edges,
+            }),
+            out,
+        );
+        return Ok(());
+    }
+    println!("graph: {} (CREATE GRAPH)", imported.graph);
+    if let Some(iri) = &imported.ontology_iri {
+        println!("ontology: {iri}");
+    }
+    println!("version: {}", imported.version.as_deref().unwrap_or("-"));
+    println!("source: {}", artifact.url);
+    println!(
+        "triples: {} -> classes: {}, properties: {}, edges: {}",
+        triples.len(),
+        imported.classes,
+        imported.properties,
+        imported.edges
+    );
+    Ok(())
+}
+
+fn cmd_onto_list(db: Option<String>, out: Out) -> Result<()> {
+    let store = open_store(db)?;
+    let graphs = lb_memory::onto::list_ontologies(&store)?;
+    if out.json {
+        print_json(&serde_json::json!({ "graphs": graphs }), out);
+        return Ok(());
+    }
+    if graphs.is_empty() {
+        println!("(no graphs)");
+        return Ok(());
+    }
+    for g in &graphs {
+        match (&g.ontology_iri, &g.version) {
+            (Some(iri), Some(v)) => println!("{}  {iri} @ {v}", g.graph),
+            (Some(iri), None) => println!("{}  {iri}", g.graph),
+            (None, _) => println!("{}", g.graph),
+        }
+        println!("    source: {}", g.source_url);
+    }
+    Ok(())
+}
+
+fn cmd_onto_drop(args: OntoDropArgs, db: Option<String>, out: Out) -> Result<()> {
+    let store = open_store(db)?;
+    lb_memory::onto::drop_ontology_graph(&store, &args.graph)?;
+    if out.json {
+        print_json(&serde_json::json!({ "dropped": args.graph }), out);
+    } else {
+        println!("dropped graph {}", args.graph);
     }
     Ok(())
 }

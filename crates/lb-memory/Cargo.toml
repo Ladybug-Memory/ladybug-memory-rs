@@ -9,8 +9,12 @@ license.workspace = true
 gliner-onnx.path = "../gliner-onnx"
 lbug.version = "0.22.3"
 anyhow = "1.0"
+ohi-sdk = "0.18.8-alpha.1"
+oxrdf = "=0.3.4"
+oxrdfio = "=0.2.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = ">=0.10,<0.11"
 regex = "1.11"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }

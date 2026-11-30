@@ -38,6 +38,27 @@ lbm review --drop <id>              # discard
 Prefer `remember` for durable facts (decisions, preferences, identities,
 gotchas). Do not store secrets; do not store whole conversation excerpts.
 
+## Ontologies (`lbm onto`)
+
+Reference vocabularies live in their own native graphs, one per ontology
+(`CREATE GRAPH w3c_sosa`), projected from
+[ohi.dev](https://ohi.dev) artifacts — same class/property/subclass/domain
+projection as ontobug, SHA-256-verified on download:
+
+```sh
+lbm onto search sensors
+lbm onto get w3c/sosa@2017              # graph `w3c_sosa` (default: `{namespace}_{name}`)
+lbm onto get w3c/sosa@2017 --graph sosa # explicit graph name
+lbm onto list                             # graphs + ontology IRI/version/source
+lbm onto drop sosa
+```
+
+Use for grounding entity types and relation names (check the
+`OntologyClass`/`OntologyProperty` nodes before inventing new labels).
+Memory facts and ontology graphs share the database file but never share
+tables; imports are refused when the graph already holds an ontology
+(re-run with `--replace` to refresh).
+
 ## Standing safeguards
 
 A `tool_call` handler consults memory on every `bash` invocation: when the
