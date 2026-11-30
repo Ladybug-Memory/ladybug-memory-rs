@@ -359,6 +359,14 @@ enum AutoOntoCommands {
     Deprecate(AutoNameArgs),
     /// Recall@k of native-vector grounding vs the lexical baseline.
     Eval(AutoEvalArgs),
+    /// Adjudicate one grounding audit row (feeds the learner).
+    Feedback(AutoFeedbackArgs),
+    /// Fit the fusion weights on adjudicated feedback.
+    Learn(AutoLearnArgs),
+    /// Mine the question log for draft candidates and stale entries.
+    Candidates(AutoCandidatesArgs),
+    /// Register an expert cue -> concept alias ("iphone maker" -> Apple).
+    Alias(AutoAliasArgs),
 }
 
 #[derive(clap::Args)]
@@ -418,6 +426,56 @@ struct AutoEvalArgs {
     /// Path to the GLiNER model snapshot (default LB_MEMORY_SNAPSHOT, else cache).
     #[arg(long, value_name = "PATH")]
     snapshot: Option<String>,
+    /// Vec-db override (default: <stem>.auto_vec.sqlite sibling of the db).
+    #[arg(long, value_name = "PATH")]
+    vec_db: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct AutoFeedbackArgs {
+    /// Audit row id (from `ground` steps).
+    #[arg(value_name = "ID")]
+    id: i64,
+    /// These hit ids were relevant (also marks accepted; repeatable).
+    /// Bare `--accept` endorses the top shown hit.
+    #[arg(long, value_name = "HIT", num_args = 0..)]
+    accept: Vec<String>,
+    /// No shown hit was relevant.
+    #[arg(long, conflicts_with_all = ["accept", "correct"])]
+    reject: bool,
+    /// These hit ids were relevant, and the showing needed fixing.
+    #[arg(long, value_name = "HIT", num_args = 0..)]
+    correct: Vec<String>,
+    /// Vec-db override (default: <stem>.auto_vec.sqlite sibling of the db).
+    #[arg(long, value_name = "PATH")]
+    vec_db: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct AutoLearnArgs {
+    /// Vec-db override (default: <stem>.auto_vec.sqlite sibling of the db).
+    #[arg(long, value_name = "PATH")]
+    vec_db: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct AutoCandidatesArgs {
+    /// Max uncovered terms to propose.
+    #[arg(long, default_value_t = 20)]
+    top: usize,
+    /// Vec-db override (default: <stem>.auto_vec.sqlite sibling of the db).
+    #[arg(long, value_name = "PATH")]
+    vec_db: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct AutoAliasArgs {
+    /// Colloquial cue (word match, case-insensitive).
+    #[arg(value_name = "ALIAS")]
+    alias: String,
+    /// Concept/metric name or id it means.
+    #[arg(value_name = "NAME")]
+    concept: String,
     /// Vec-db override (default: <stem>.auto_vec.sqlite sibling of the db).
     #[arg(long, value_name = "PATH")]
     vec_db: Option<String>,
@@ -1386,6 +1444,10 @@ fn cmd_auto_onto(args: AutoOntoCli, db: Option<String>, out: Out) -> Result<()> 
         AutoOntoCommands::Certify(a) => cmd_auto_certify(a, db, out, false),
         AutoOntoCommands::Deprecate(a) => cmd_auto_certify(a, db, out, true),
         AutoOntoCommands::Eval(a) => cmd_auto_eval(a, db, out),
+        AutoOntoCommands::Feedback(a) => cmd_auto_feedback(a, db, out),
+        AutoOntoCommands::Learn(a) => cmd_auto_learn(a, db, out),
+        AutoOntoCommands::Candidates(a) => cmd_auto_candidates(a, db, out),
+        AutoOntoCommands::Alias(a) => cmd_auto_alias(a, db, out),
     }
 }
 
@@ -1536,6 +1598,107 @@ fn cmd_auto_eval(args: AutoEvalArgs, db: Option<String>, out: Out) -> Result<()>
     );
     for m in report.misses.iter().take(10) {
         println!("miss: {m}");
+    }
+    Ok(())
+}
+
+fn cmd_auto_feedback(args: AutoFeedbackArgs, db: Option<String>, out: Out) -> Result<()> {
+    let store = open_store(db)?;
+    lb_memory::auto_onto::ensure_auto_schema(&store)?;
+    let vecdb = open_auto_vec(&store, args.vec_db)?;
+    let (outcome, mut accepted): (&str, Vec<String>) = if args.reject {
+        ("rejected", vec![])
+    } else if !args.correct.is_empty() {
+        ("corrected", args.correct.clone())
+    } else {
+        ("accepted", args.accept.clone())
+    };
+    // Bare `--accept` endorses the top shown hit.
+    if (outcome == "accepted" || outcome == "corrected") && accepted.is_empty() {
+        let top = lb_memory::auto_onto::list_feedback(&vecdb, 10_000)?
+            .into_iter()
+            .find(|e| e.id == args.id)
+            .and_then(|e| e.hits.into_iter().next().map(|h| h.id));
+        if let Some(id) = top {
+            accepted = vec![id];
+        } else {
+            return Err(anyhow!("no such feedback row #{}", args.id));
+        }
+    }
+    if !lb_memory::auto_onto::adjudicate_feedback(&vecdb, args.id, outcome, &accepted)? {
+        return Err(anyhow!("no such feedback row #{}", args.id));
+    }
+    if out.json {
+        print_json(
+            &serde_json::json!({ "id": args.id, "outcome": outcome, "accepted": accepted }),
+            out,
+        );
+    } else {
+        println!("feedback #{} -> {outcome} ({})", args.id, accepted.join(", "));
+    }
+    Ok(())
+}
+
+fn cmd_auto_learn(args: AutoLearnArgs, db: Option<String>, out: Out) -> Result<()> {
+    let store = open_store(db)?;
+    lb_memory::auto_onto::ensure_auto_schema(&store)?;
+    let vecdb = open_auto_vec(&store, args.vec_db)?;
+    let report = lb_memory::auto_onto::learn_weights(&vecdb)?;
+    if out.json {
+        print_json(&serde_json::to_value(&report)?, out);
+        return Ok(());
+    }
+    let w = &report.weights;
+    println!(
+        "fitted on {} rows ({} shown hits): train accuracy {:.2}",
+        report.n_feedback, report.n_examples, report.train_accuracy
+    );
+    println!(
+        "w_vec={:.3} w_lex={:.3} w_cert={:.3} w_dep={:.3} w_alias={:.3}",
+        w.w_vec, w.w_lex, w.w_cert, w.w_dep, w.w_alias
+    );
+    Ok(())
+}
+
+fn cmd_auto_candidates(args: AutoCandidatesArgs, db: Option<String>, out: Out) -> Result<()> {
+    let store = open_store(db)?;
+    lb_memory::auto_onto::ensure_auto_schema(&store)?;
+    let vecdb = open_auto_vec(&store, args.vec_db)?;
+    let report = lb_memory::auto_onto::mine_candidates(&store, &vecdb, args.top)?;
+    if out.json {
+        print_json(&serde_json::to_value(&report)?, out);
+        return Ok(());
+    }
+    println!("mined {} questions", report.n_questions);
+    if report.uncovered.is_empty() {
+        println!("uncovered terms: (none — the log is covered)");
+    } else {
+        println!("uncovered terms (draft proposals):");
+        for (tok, n) in &report.uncovered {
+            println!("  - {tok} (×{n})");
+        }
+    }
+    if report.stale_certified.is_empty() {
+        println!("stale certified: (none)");
+    } else {
+        println!("stale certified (never retrieved — demote or ground better):");
+        for name in &report.stale_certified {
+            println!("  - {name}");
+        }
+    }
+    println!("learned aliases: {}", report.learned_aliases);
+    Ok(())
+}
+
+fn cmd_auto_alias(args: AutoAliasArgs, db: Option<String>, out: Out) -> Result<()> {
+    let store = open_store(db)?;
+    lb_memory::auto_onto::ensure_auto_schema(&store)?;
+    let vecdb = open_auto_vec(&store, args.vec_db)?;
+    let id = lb_memory::auto_onto::register_alias(&store, &vecdb, &args.alias, &args.concept)?;
+    if out.json {
+        print_json(&serde_json::json!({ "alias": args.alias, "concept_id": id }), out);
+    } else {
+        println!("'{}' -> {id} (bonus on word match at grounding)", args.alias);
     }
     Ok(())
 }
